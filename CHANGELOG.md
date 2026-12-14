@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-14
+
+Find leases by lessor FRN and trace candidate receive frequencies to the microwave antennas that transmit them.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-11-17
 
 Cursors bind to the search that minted them, find_transmitters reaches 230 km, get_license names lessees and lessors, and search_licenses filters by expiration and grant date. mirror:init and mirror:refresh report license counts.
