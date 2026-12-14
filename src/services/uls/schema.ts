@@ -606,8 +606,7 @@ async function createExclusive(path: string, body: string): Promise<boolean> {
 
 /** Outcome of {@link acquireIngestLock}. */
 export type IngestLockAttempt =
-  | { reclaimed?: IngestLockHolder; taken: true }
-  | { holder: IngestLockHolder; taken: false };
+  { reclaimed?: IngestLockHolder; taken: true } | { holder: IngestLockHolder; taken: false };
 
 /**
  * Take the ingest lock for `holder`. A lock whose recorded process is gone is reclaimed under

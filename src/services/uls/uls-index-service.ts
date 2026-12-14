@@ -109,8 +109,8 @@ export interface UlsIndexServiceOptions {
   services: readonly ServiceGroup[];
 }
 
-/** Half a hertz, in MHz: the tolerance of every band-overlap test. */
-const OVERLAP_EPSILON_MHZ = 0.0000005;
+/** Half a hertz, in MHz. Point queries and point assignments include this margin. */
+export const OVERLAP_EPSILON_MHZ = 0.0000005;
 
 /** Mean Earth radius (IUGG), km. */
 const EARTH_RADIUS_KM = 6371.0088;
@@ -275,6 +275,43 @@ function condition(sql: string, ...args: SqlValue[]): Condition {
 
 const whereSql = (conditions: readonly Condition[]) => conditions.map((c) => c.sql).join(' AND ');
 const whereArgs = (conditions: readonly Condition[]) => conditions.flatMap((c) => c.args);
+
+/**
+ * The index always needs the point margin. Positive-width spans must additionally overlap
+ * inside the original query. Emission widening adds two binary floats, so restore each
+ * computed edge to half the finest designator step (0.001 Hz) before strict comparison.
+ * Leave query bounds and filed market edges untouched.
+ */
+function occupiedOverlap(band: Band, kind: 'site' | 'market' = 'site') {
+  const low = band.lowMhz - OVERLAP_EPSILON_MHZ;
+  const high = band.highMhz + OVERLAP_EPSILON_MHZ;
+  const lower = kind === 'site' ? '+f.occ_low' : '+mb.lower';
+  const upper = kind === 'site' ? 'f.occ_high' : 'COALESCE(mb.upper, mb.lower)';
+  const bounds = `${lower} <= ? AND ${upper} >= ?`;
+  const edge = (column: string) => (kind === 'site' ? `round(${column} * 2e9) / 2e9` : column);
+  const match =
+    band.lowMhz === band.highMhz
+      ? condition(bounds, high, low)
+      : condition(
+          `${bounds} AND (${lower} = ${upper} OR (${edge(lower)} < ? AND ${edge(upper)} > ?))`,
+          high,
+          low,
+          band.highMhz,
+          band.lowMhz,
+        );
+  return { low, high, match };
+}
+
+type OccupiedOverlap = ReturnType<typeof occupiedOverlap>;
+
+/** PA and FR share a transmit antenna, never a path ID. Both joins use the USI index prefix. */
+const PATH_TRANSMITTER =
+  'p.usi = f.usi AND p.location_number = f.location_number AND p.antenna_number = f.antenna_number';
+
+/** A PA endpoint names a number on the same license, even when it files another callsign. */
+const RECEIVE_ENDPOINT = `lo.location_class IN ('R', 'P') AND NOT EXISTS (
+  SELECT 1 FROM locations other WHERE other.usi = lo.usi
+  AND other.location_number = lo.location_number AND other.site_seq <> lo.site_seq)`;
 
 /**
  * A license or site filter of `searchFrequencies`. `pinned` states it with each index column
@@ -494,7 +531,7 @@ function encodeCursor(generation: string, tag: string, digest: string, key: Curs
  * Decode a cursor minted for this generation, query shape, and input digest; `undefined` when it
  * does not decode, belongs to another generation (a rebuild happened), carries another search's
  * digest, or has the wrong shape. A cursor minted before cursors carried a digest
- * (`[generation, tag, ...key]`) still decodes on its generation and shape alone.
+ * (`[generation, tag, ...key]`) still decodes for searches available at that time.
  */
 function decodeCursor(
   cursor: string,
@@ -502,6 +539,7 @@ function decodeCursor(
   tag: string,
   digest: string,
   shape: readonly ('number' | 'string' | 'string?')[],
+  requireDigest = false,
 ): (string | number | null)[] | undefined {
   let parsed: unknown;
   try {
@@ -511,6 +549,7 @@ function decodeCursor(
   }
   if (!Array.isArray(parsed) || parsed[0] !== generation || parsed[1] !== tag) return;
   const bound = parsed.length === shape.length + 3;
+  if (!bound && requireDigest) return;
   if (bound && parsed[2] !== digest) return;
   const key = parsed.slice(bound ? 3 : 2) as unknown[];
   if (key.length !== shape.length) return;
@@ -582,21 +621,11 @@ function boundingBox(
 }
 
 /**
- * Collapse a site's frequency rows (already ordered by frequency) on `(frequency, upper)`
- * across antennas and modulation steps: distinct station classes and emissions, the widest
- * bandwidth, and the highest ERP and EIRP.
+ * Collapse direct rows across antennas and modulation steps. A path has no frequency key,
+ * so keep receive candidates separate by source antenna, even on the same frequency.
  */
 function collapseFrequencies(
-  rows: Pick<
-    FrequencyRow,
-    | 'bandwidth_mhz'
-    | 'class_station'
-    | 'eirp_dbm'
-    | 'emissions'
-    | 'erp_w'
-    | 'frequency_mhz'
-    | 'upper_mhz'
-  >[],
+  rows: (FrequencyRow & { path_number?: number | null })[],
 ): SiteFrequency[] {
   const groups = new Map<
     string,
@@ -607,13 +636,15 @@ function collapseFrequencies(
       emissions: Set<string>;
       erp: number | null;
       frequency: number;
+      source?: { location: number; antenna: number; paths: Set<number> };
       upper: number | null;
     }
   >();
   const max = (a: number | null, b: number | null) =>
     a === null ? b : b === null ? a : Math.max(a, b);
   for (const row of rows) {
-    const key = `${row.frequency_mhz}|${row.upper_mhz ?? ''}`;
+    const source = row.path_number == null ? '' : `${row.location_number}:${row.antenna_number}`;
+    const key = `${row.frequency_mhz}|${row.upper_mhz ?? ''}|${source}`;
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -626,6 +657,14 @@ function collapseFrequencies(
         eirp: null,
       };
       groups.set(key, group);
+    }
+    if (row.path_number != null) {
+      group.source ??= {
+        location: row.location_number,
+        antenna: row.antenna_number,
+        paths: new Set(),
+      };
+      group.source.paths.add(row.path_number);
     }
     group.bandwidth = max(group.bandwidth, row.bandwidth_mhz);
     group.erp = max(group.erp, row.erp_w);
@@ -641,6 +680,13 @@ function collapseFrequencies(
     ...opt('maxErpW', group.erp),
     ...opt('maxEirpDbm', group.eirp),
     emissions: [...group.emissions],
+    ...(group.source && {
+      receiveCandidate: {
+        transmitLocationNumber: group.source.location,
+        transmitAntennaNumber: group.source.antenna,
+        pathNumbers: [...group.source.paths],
+      },
+    }),
   }));
 }
 
@@ -911,6 +957,8 @@ export class UlsIndexService {
       params.expiresBefore,
       params.grantedAfter,
       params.grantedBefore,
+      // Preserve the digest for existing searches.
+      ...(params.lessorFrn ? [params.lessorFrn] : []),
     ]);
     const where: string[] = [];
     const args: SqlValue[] = [];
@@ -920,6 +968,15 @@ export class UlsIndexService {
     };
     if (params.callsign) filter('l.callsign = ?', params.callsign);
     if (params.frn) filter('l.frn = ?', params.frn);
+    if (params.lessorFrn) {
+      // IN keeps one result per lease even when several matching parents link to it.
+      where.push('l.is_lease = 1');
+      filter(
+        `l.usi IN (SELECT ll.lease_usi FROM licenses p
+          JOIN lease_links ll ON ll.parent_usi = p.usi WHERE p.frn = ?)`,
+        params.lessorFrn,
+      );
+    }
     if (params.marketCode) filter('l.market_code = ?', params.marketCode);
     if (params.radioService) filter('l.radio_service_code = ?', params.radioService);
     if (params.status !== 'any') filter('l.license_status = ?', params.status);
@@ -944,7 +1001,14 @@ export class UlsIndexService {
     let keyset = '';
     const keysetArgs: SqlValue[] = [];
     if (params.cursor) {
-      const key = decodeCursor(params.cursor, scoreState, 'r', digest, ['number', 'number']);
+      const key = decodeCursor(
+        params.cursor,
+        scoreState,
+        'r',
+        digest,
+        ['number', 'number'],
+        !!params.lessorFrn,
+      );
       if (!key) return { ok: false, reason: 'invalid_cursor' };
       keyset = 'WHERE (score, usi) > (?, ?)';
       keysetArgs.push(...(key as number[]));
@@ -961,7 +1025,7 @@ export class UlsIndexService {
     return {
       ok: true,
       total,
-      rows: this.licenseSummaries(db, rows.slice(0, params.limit)),
+      rows: this.licenseSummaries(db, rows.slice(0, params.limit), params.lessorFrn),
       ...(rows.length > params.limit &&
         last && { nextCursor: encodeCursor(scoreState, 'r', digest, [last.score, last.usi]) }),
     };
@@ -985,7 +1049,14 @@ export class UlsIndexService {
     const pageWhere = [...where];
     const pageArgs = [...args];
     if (params.cursor) {
-      const key = decodeCursor(params.cursor, id, 'c', digest, ['string?', 'number']);
+      const key = decodeCursor(
+        params.cursor,
+        id,
+        'c',
+        digest,
+        ['string?', 'number'],
+        !!params.lessorFrn,
+      );
       if (!key) return { ok: false, reason: 'invalid_cursor' };
       const [callsign, usi] = key as [string | null, number];
       // ULS files a few old records without a callsign; they sort first (NULL) in callsign order.
@@ -1007,7 +1078,7 @@ export class UlsIndexService {
     return {
       ok: true,
       total,
-      rows: this.licenseSummaries(db, rows.slice(0, params.limit)),
+      rows: this.licenseSummaries(db, rows.slice(0, params.limit), params.lessorFrn),
       ...(rows.length > params.limit &&
         last && {
           nextCursor: encodeCursor(id, 'c', digest, [last.callsign ?? null, last.usi] as CursorKey),
@@ -1015,7 +1086,11 @@ export class UlsIndexService {
     };
   }
 
-  private licenseSummaries(db: SqliteHandle, rows: LicenseRow[]): LicenseSummary[] {
+  private licenseSummaries(
+    db: SqliteHandle,
+    rows: LicenseRow[],
+    lessorFrn?: string,
+  ): LicenseSummary[] {
     const locationCount = db.prepare<{ n: number }>(
       'SELECT count(*) AS n FROM locations WHERE usi = ?',
     );
@@ -1023,12 +1098,27 @@ export class UlsIndexService {
     const frequencyCount = db.prepare<{ n: number }>(
       'SELECT count(*) AS n FROM frequencies WHERE usi = ? AND frequency_mhz IS NOT NULL',
     );
-    return rows.map((row) =>
-      this.licenseSummary(row, {
+    const parents = lessorFrn
+      ? db.prepare<{ callsign: string | null; usi: number }>(
+          `SELECT DISTINCT p.usi, COALESCE(ll.parent_callsign, p.callsign) AS callsign
+           FROM lease_links ll JOIN licenses p ON p.usi = ll.parent_usi
+           WHERE ll.lease_usi = ? AND p.frn = ? ORDER BY p.usi, callsign`,
+        )
+      : undefined;
+    return rows.map((row) => {
+      const summary = this.licenseSummary(row, {
         locations: locationCount.get(row.usi)?.n ?? 0,
         frequencies: frequencyCount.get(row.usi)?.n ?? 0,
-      }),
-    );
+      });
+      if (parents && lessorFrn) {
+        summary.leasedFrom = parents.all(row.usi, lessorFrn).map(({ usi, callsign }) => ({
+          usi: String(usi),
+          ...opt('callsign', callsign),
+          frn: lessorFrn,
+        }));
+      }
+      return summary;
+    });
   }
 
   private licenseSummary(
@@ -1534,12 +1624,14 @@ export class UlsIndexService {
    * box ({@link transmitterCandidates}), then haversine distance in JS, keyset-paginated on
    * `(distance, usi, location_number, site_seq)`. A mobile or temporary-fixed area is filed as
    * a center and a radius of operation, so it is a site at its center, matched and ranked by
-   * the center's distance. With a band, only sites authorized on an overlapping frequency
-   * match, and each site lists only its overlapping frequencies; with a location type or class, only
+   * the center's distance. A band matches direct assignments and candidate receive frequencies
+   * at unambiguous R/P endpoints. With a location type or class, only
    * sites of that type or class match. Frequencies are filed against a location number, so every site
    * sharing one lists the number's frequencies and carries `sitesSharingNumber`.
    */
-  async findTransmitters(params: FindTransmittersParams): Promise<PageResult<TransmitterSite>> {
+  async findTransmitters(
+    params: FindTransmittersParams,
+  ): Promise<PageResult<TransmitterSite> & { pathCoverageIncomplete?: boolean }> {
     const { db, id } = await this.requireGeneration();
     const digest = await inputDigest([
       'transmitters',
@@ -1564,8 +1656,11 @@ export class UlsIndexService {
       if (!key) return { ok: false, reason: 'invalid_cursor' };
       after = key as CursorKey;
     }
-    const overlap = params.band && this.overlapArgs(params.band);
-    const candidates = this.transmitterCandidates(db, params, overlap);
+    const overlap = params.band && occupiedOverlap(params.band);
+    const includePaths =
+      !!overlap &&
+      (!params.locationClass || params.locationClass === 'R' || params.locationClass === 'P');
+    const candidates = this.transmitterCandidates(db, params, overlap, includePaths);
 
     const siteKey = (site: { distance: number; loc: number; seq: number; usi: number }) => [
       site.distance,
@@ -1594,20 +1689,34 @@ export class UlsIndexService {
        WHERE lo.usi = ? AND lo.location_number = ? AND lo.site_seq = ?`,
     );
     const frequencyQuery = db.prepare<FrequencyRow>(
-      `SELECT * FROM frequencies WHERE usi = ? AND location_number = ? AND frequency_mhz IS NOT NULL
-       ${overlap ? 'AND occ_low <= ? AND occ_high >= ?' : ''}
+      `SELECT f.* FROM frequencies f WHERE f.usi = ? AND f.location_number = ? AND f.frequency_mhz IS NOT NULL
+       ${overlap ? `AND ${overlap.match.sql}` : ''}
        ORDER BY frequency_mhz, upper_mhz`,
     );
+    const receiveQuery =
+      includePaths &&
+      overlap &&
+      db.prepare<FrequencyRow & { path_number: number }>(
+        `SELECT f.*, p.path_number FROM paths p CROSS JOIN frequencies f ON ${PATH_TRANSMITTER}
+       WHERE p.usi = ? AND p.receive_location_number = ? AND ${overlap.match.sql}
+       ORDER BY f.frequency_mhz, f.upper_mhz, p.location_number, p.antenna_number, p.path_number`,
+      );
     const rows = page.flatMap((candidate): TransmitterSite[] => {
       const site = siteQuery.get(candidate.usi, candidate.loc, candidate.seq);
       if (!site) return [];
-      const frequencies = collapseFrequencies(
-        frequencyQuery.all(
-          candidate.usi,
-          candidate.loc,
-          ...(overlap ? [overlap.high, overlap.low] : []),
-        ),
-      );
+      const args = [candidate.usi, candidate.loc, ...(overlap?.match.args ?? [])];
+      const assignments = frequencyQuery.all(...args);
+      if (
+        receiveQuery &&
+        site.sites === 1 &&
+        (site.location_class === 'R' || site.location_class === 'P')
+      ) {
+        for (const row of receiveQuery.all(...args)) assignments.push(row);
+        assignments.sort(
+          (a, b) => a.frequency_mhz - b.frequency_mhz || (a.upper_mhz ?? 0) - (b.upper_mhz ?? 0),
+        );
+      }
+      const frequencies = collapseFrequencies(assignments);
       const shownFrequencies = frequencies.slice(0, params.maxFrequenciesPerSite);
       return [
         {
@@ -1636,6 +1745,7 @@ export class UlsIndexService {
       ok: true,
       rows,
       total: inRange.length,
+      ...(includePaths && { pathCoverageIncomplete: isPathCoverageIncomplete(db) }),
       ...(remaining.length > params.limit &&
         last && { nextCursor: encodeCursor(id, 't', digest, siteKey(last)) }),
     };
@@ -1651,7 +1761,8 @@ export class UlsIndexService {
   private transmitterCandidates(
     db: SqliteHandle,
     params: FindTransmittersParams,
-    overlap: { high: number; low: number } | undefined,
+    overlap: OccupiedOverlap | undefined,
+    includePaths: boolean,
   ): TransmitterCandidate[] {
     const box = boundingBox(params.latitude, params.longitude, params.radiusKm);
     const statuses = liveStatuses(params.status);
@@ -1674,25 +1785,38 @@ export class UlsIndexService {
       );
       if (coverCount(db, 'frequencies', 'occ_low', ranges, exactCap + 1) <= exactCap) {
         driver = 'band_index';
-        const assigned = [
-          condition('+f.occ_low <= ?', overlap.high),
-          condition('f.occ_high >= ?', overlap.low),
-          rangeCondition('f', 'occ_low', ranges),
-        ];
+        const assigned = [overlap.match, rangeCondition('f', 'occ_low', ranges)];
+        const matched = `SELECT DISTINCT f.usi, f.location_number, f.antenna_number FROM frequencies f WHERE ${whereSql(assigned)}`;
+        const sites = includePaths
+          ? `WITH matched AS MATERIALIZED (${matched})
+             SELECT usi, location_number FROM matched
+             UNION
+             SELECT p.usi, p.receive_location_number FROM matched f
+             CROSS JOIN paths p ON ${PATH_TRANSMITTER}
+             CROSS JOIN locations lo ON lo.usi = p.usi AND lo.location_number = p.receive_location_number
+             WHERE ${RECEIVE_ENDPOINT}`
+          : `SELECT DISTINCT f.usi, f.location_number FROM frequencies f WHERE ${whereSql(assigned)}`;
         source = condition(
-          `(SELECT DISTINCT f.usi, f.location_number FROM frequencies f WHERE ${whereSql(assigned)}) m
+          `(${sites}) m
            CROSS JOIN locations lo ON lo.usi = m.usi AND lo.location_number = m.location_number
            CROSS JOIN licenses l ON l.usi = lo.usi`,
           ...whereArgs(assigned),
         );
       } else {
+        const direct = `EXISTS (SELECT 1 FROM frequencies f WHERE f.usi = lo.usi
+               AND f.location_number = lo.location_number AND ${overlap.match.sql})`;
+        const received = `${RECEIVE_ENDPOINT} AND EXISTS (
+            SELECT 1 FROM paths p CROSS JOIN frequencies f ON ${PATH_TRANSMITTER}
+            WHERE p.usi = lo.usi AND p.receive_location_number = lo.location_number
+              AND ${overlap.match.sql})`;
         conditions.push(
-          condition(
-            `EXISTS (SELECT 1 FROM frequencies f WHERE f.usi = lo.usi
-               AND f.location_number = lo.location_number AND f.occ_low <= ? AND f.occ_high >= ?)`,
-            overlap.high,
-            overlap.low,
-          ),
+          includePaths
+            ? condition(
+                `(${direct} OR (${received}))`,
+                ...overlap.match.args,
+                ...overlap.match.args,
+              )
+            : condition(direct, ...overlap.match.args),
         );
       }
     }
@@ -1800,14 +1924,13 @@ export class UlsIndexService {
       });
     }
 
-    const overlap = this.overlapArgs(params.band);
     const fetch = params.limit + 1;
     const sides: SidePage[] = [];
     if (params.kind !== 'market') {
-      sides.push(this.searchSide(db, this.siteSide(db, params, overlap, filters), after, fetch));
+      sides.push(this.searchSide(db, this.siteSide(db, params, filters), after, fetch));
     }
     if (params.kind !== 'site') {
-      sides.push(this.searchSide(db, this.marketSide(db, params, overlap, filters), after, fetch));
+      sides.push(this.searchSide(db, this.marketSide(db, params, filters), after, fetch));
     }
 
     // Rows past the key one side is complete through may sort after rows that side has not read.
@@ -2037,9 +2160,9 @@ export class UlsIndexService {
   private siteSide(
     db: SqliteHandle,
     params: SearchFrequenciesParams,
-    overlap: { high: number; low: number },
     filters: FrequencyFilter[],
   ): AssignmentSide<SiteAssignmentRow> {
+    const overlap = occupiedOverlap(params.band);
     return {
       table: 'frequencies',
       alias: 'f',
@@ -2052,11 +2175,7 @@ export class UlsIndexService {
       joins: `JOIN licenses l ON l.usi = f.usi
         ${params.state ? 'JOIN' : 'LEFT JOIN'} locations lo
           ON lo.usi = f.usi AND lo.location_number = f.location_number`,
-      where: [
-        condition('+f.occ_low <= ?', overlap.high),
-        condition('f.occ_high >= ?', overlap.low),
-        condition('f.frequency_mhz IS NOT NULL'),
-      ],
+      where: [overlap.match, condition('f.frequency_mhz IS NOT NULL')],
       filters: params.state
         ? [
             ...filters,
@@ -2108,9 +2227,9 @@ export class UlsIndexService {
   private marketSide(
     db: SqliteHandle,
     params: SearchFrequenciesParams,
-    overlap: { high: number; low: number },
     filters: FrequencyFilter[],
   ): AssignmentSide<MarketBlockRow> {
+    const overlap = occupiedOverlap(params.band, 'market');
     return {
       table: 'market_blocks',
       alias: 'mb',
@@ -2121,11 +2240,7 @@ export class UlsIndexService {
       reach: () => 0,
       widest: readMetaNumber(db, META_KEYS.maxMarketBand),
       joins: 'JOIN licenses l ON l.usi = mb.usi',
-      where: [
-        condition('+mb.lower <= ?', overlap.high),
-        condition('+mb.lower > 0'),
-        condition('COALESCE(mb.upper, mb.lower) >= ?', overlap.low),
-      ],
+      where: [overlap.match, condition('+mb.lower > 0')],
       filters: params.state
         ? [...filters, { pinned: [marketStateCondition(params.state)] }]
         : filters,
@@ -2150,11 +2265,6 @@ export class UlsIndexService {
   }
 
   // --- Shared ---------------------------------------------------------------------------
-
-  /** The overlap test's bounds: a row overlaps when `occ_low ≤ high` and `occ_high ≥ low`. */
-  private overlapArgs(band: Band): { high: number; low: number } {
-    return { low: band.lowMhz - OVERLAP_EPSILON_MHZ, high: band.highMhz + OVERLAP_EPSILON_MHZ };
-  }
 
   /** License fields shared by site and assignment rows, redaction applied. */
   private siteHead(row: LicenseHeadRow): {

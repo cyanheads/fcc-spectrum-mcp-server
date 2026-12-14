@@ -7,13 +7,14 @@
  * @module tests/tools/search-licenses.tool.test
  */
 
+import { join } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { searchLicenses } from '@/mcp-server/tools/definitions/search-licenses.tool.js';
 import { LICENSE_STATUSES } from '@/services/uls/codes.js';
-import { writePointer } from '@/services/uls/schema.js';
+import { createUlsStore, writePointer } from '@/services/uls/schema.js';
 import {
   type ContractResult,
   contractText,
@@ -31,6 +32,7 @@ import {
 } from '../fixtures/tool-harness.js';
 import {
   carrierNamesWeekly,
+  LEASE_PARTIES_WEEKLY,
   LICENSE_DATES_WEEKLY,
   MARKET_CODES_WEEKLY,
 } from '../fixtures/uls-fixtures.js';
@@ -119,6 +121,7 @@ describe('warm index', () => {
           callsign: '',
           licensee: '   ',
           frn: ' ',
+          lessor_frn: ' ',
           market_code: ' ',
           radio_service: '',
           state: '',
@@ -137,6 +140,7 @@ describe('warm index', () => {
         'no_criteria',
       );
       expect(error.data?.recovery?.hint).toContain('market_code');
+      expect(error.data?.recovery?.hint).toContain('lessor_frn');
     });
 
     it('fails unknown_radio_service for a code neither the table nor the index holds', async () => {
@@ -270,6 +274,42 @@ describe('warm index', () => {
   });
 
   describe('paging', () => {
+    it('finds leases by normalized lessor FRN alone, keeping lessee identities', async () => {
+      const result = await run({ lessor_frn: ' 333-4444 ' });
+      const data = page(result);
+      expect(data.appliedFilters).toEqual({ lessor_frn: '0003334444', status: 'A' });
+      expect(data.totalCount).toBe(2);
+      expect(usis(data.licenses)).toEqual(['2002', '2004']);
+      expect(data.licenses[0]).toMatchObject({
+        frn: '0004445555',
+        licenseeName: 'Leaseholder Wireless LLC',
+        leasedFrom: [{ usi: '2001', callsign: 'KZZ801', frn: '0003334444' }],
+      });
+      expect(data.notice).toContain('parent');
+      expect(contractText(result)).toContain('lessor_frn="0003334444"');
+      expectCarries(contractText(result), data);
+    });
+
+    it('keeps the callsign and ranked cursors for searches without a lessor', async () => {
+      const ordered = page(await run({ radio_service: 'CD', status: 'any', limit: 3 }));
+      expect(ordered.nextCursor).toBe(
+        forgeCursor(FIXTURE_GENERATION_ID, 'c', 'rJ8OkVw1nmcq7FYTpddz7w', 'KZZ902', 1002),
+      );
+      const ranked = page(await run({ licensee: 'paging', status: 'any', limit: 2 }));
+      expect(ranked.nextCursor).toBe(
+        forgeCursor(
+          `${FIXTURE_GENERATION_ID}+0.`,
+          'r',
+          'VU0SC9NfTzeBpc8dQor69Q',
+          -1.2455478391807664,
+          1005,
+        ),
+      );
+      const lease = page(await run({ callsign: 'L000000001' }));
+      expect(lease.licenses).toMatchObject([{ usi: '2002', isLease: true }]);
+      expect(lease.licenses[0]).not.toHaveProperty('leasedFrom');
+    });
+
     it.each([101, 1000000])(
       'clamps requested limit %i and composes empty-result guidance',
       async (requested) => {
@@ -627,6 +667,141 @@ describe('warm index', () => {
       expect(rendered).toContain('**Lease:** yes');
       expect(rendered.endsWith('**nextCursor:** abc_DEF-1')).toBe(true);
     });
+  });
+});
+
+describe('lease search by parent FRN', () => {
+  const lessor_frn = '0003334444';
+  let fixture: FixtureIndex;
+  beforeAll(async () => {
+    fixture = await buildFixtureIndex({ weekly: { paging: LEASE_PARTIES_WEEKLY } });
+    const store = createUlsStore(join(fixture.mirrorDir, fixture.generation));
+    try {
+      // Duplicate link, multiple matching parents, unrelated parent, and an LL on a non-lease.
+      (await store.raw()).exec(`
+        UPDATE licenses SET frn = '0003334444' WHERE usi IN (7304, 2007);
+        UPDATE licenses SET frn = '0001112222' WHERE usi = 7301;
+        UPDATE licenses SET license_status = 'C' WHERE usi = 2004;
+        INSERT INTO lease_links (lease_usi, parent_usi, parent_callsign) VALUES
+          (2002, 2001, 'KZZ801'), (2002, 7304, NULL), (2002, 7301, 'KZZ731'),
+          (7303, 2007, NULL), (7301, 2001, 'KZZ801'), (7306, 7398, 'KZZ801');
+      `);
+    } finally {
+      await store.close();
+    }
+  });
+  beforeEach(async () => {
+    await useIndex(fixture.mirrorDir);
+  });
+  afterAll(async () => {
+    await releaseIndex();
+    await fixture.dispose();
+  });
+
+  it('limits parent identifiers to distinct matches and filters on the lease', async () => {
+    const input = {
+      lessor_frn,
+      frn: '4445555',
+      callsign: 'L000000001',
+      market_code: 'BTA138',
+      radio_service: 'BR',
+      state: 'MN',
+      granted_after: '2015-05-05',
+    };
+    const result = await run(input);
+    const data = page(result);
+    expect(data.totalCount).toBe(1);
+    expect(data.licenses[0]?.leasedFrom).toEqual([
+      { usi: '2001', callsign: 'KZZ801', frn: lessor_frn },
+      { usi: '7304', callsign: 'KZZ734', frn: lessor_frn },
+    ]);
+    expectCarries(contractText(result), data);
+    expect(JSON.stringify(result)).not.toMatch(/Morgan|TACOMA|KZZ731/);
+    for (const change of [
+      { frn: lessor_frn },
+      { market_code: 'BTA028' },
+      { radio_service: 'CD' },
+      { state: 'ND' },
+      { granted_after: '2015-05-06' },
+    ]) {
+      expect(page(await run({ ...input, ...change })).totalCount).toBe(0);
+    }
+  });
+
+  it('keeps the lessee redacted and omits an unfiled parent callsign', async () => {
+    const result = await run({ lessor_frn, callsign: 'L000073003' });
+    expect(page(result).licenses).toMatchObject([
+      {
+        licenseeRedacted: true,
+        licenseeName: null,
+        leasedFrom: [{ usi: '2007', frn: lessor_frn }],
+      },
+    ]);
+    expect(contractText(result)).toContain('(no callsign) · USI 2007');
+    expect(JSON.stringify(result)).not.toMatch(/Jordan|OLYMPIA|Legacy Broadband/);
+    const byName = { lessor_frn, licensee: 'Jordan' };
+    expect(page(await run(byName)).totalCount).toBe(0);
+    await useIndex(fixture.mirrorDir, { redactIndividuals: false });
+    expect(usis(page(await run(byName)).licenses)).toEqual(['7303']);
+  });
+
+  it('requires an indexed parent USI with a filed FRN, even if a callsign matches', async () => {
+    for (const callsign of ['L000073006', 'L000073008']) {
+      const result = await run({ lessor_frn, status: 'any', callsign });
+      expect(page(result)).toMatchObject({ totalCount: 0, licenses: [] });
+      expect(page(result).notice).toContain('missing parent or unfiled FRN');
+      expect(contractText(result)).toContain('missing parent or unfiled FRN');
+    }
+  });
+
+  it('defaults to active leases and discloses a clamped limit', async () => {
+    const result = await run({ lessor_frn, limit: 101 });
+    expect(page(result)).toMatchObject({ totalCount: 3, cap: 100, truncated: false });
+    expect(usis(page(result).licenses)).toEqual(['2002', '7303', '7305']);
+    expect(contractText(result)).toContain('limit 101 was clamped to 100');
+  });
+
+  it.each([
+    ['callsign', { radio_service: 'BR' }],
+    ['rank', { licensee: 'le' }],
+  ] as const)('counts leases once and binds the %s cursor', async (_, filters) => {
+    const input = { ...filters, status: 'any', limit: 1 };
+    const first = page(await run({ ...input, lessor_frn }));
+    expect(first).toMatchObject({ totalCount: 2, truncated: true, shown: 1 });
+    const cursor = first.nextCursor;
+    if (!cursor) throw new Error('Expected a lease cursor');
+    const last = page(await run({ ...input, lessor_frn: '333-4444', cursor }));
+    expect(last).toMatchObject({ totalCount: 2, truncated: false, shown: 1 });
+    expect(usis([...first.licenses, ...last.licenses]).sort()).toEqual(['2002', '2004']);
+    for (const changed of [undefined, '1112222']) {
+      expectDeclaredError(
+        searchLicenses,
+        await run({ ...input, lessor_frn: changed, cursor }),
+        'invalid_cursor',
+      );
+    }
+    const [generation, tag, digest, ...key] = JSON.parse(
+      Buffer.from(cursor, 'base64url').toString(),
+    );
+    const legacy = forgeCursor(generation, tag, ...key);
+    expectDeclaredError(
+      searchLicenses,
+      await run({ ...input, lessor_frn, cursor: legacy }),
+      'invalid_cursor',
+    );
+    const past = forgeCursor(generation, tag, digest, tag === 'c' ? 'Z' : 1, 99999);
+    expect(page(await run({ ...input, lessor_frn, cursor: past }))).toMatchObject({
+      totalCount: 2,
+      shown: 0,
+      truncated: false,
+      licenses: [],
+    });
+  });
+
+  it.each(['12345678901', 'bad', '---'])('rejects malformed lessor_frn %j', async (value) => {
+    const error = errorOf(await run({ lessor_frn: value }));
+    expect(error.data?.reason).toBe('invalid_arguments');
+    expect(error.data?.issues).toEqual([expect.objectContaining({ path: ['lessor_frn'] })]);
   });
 });
 

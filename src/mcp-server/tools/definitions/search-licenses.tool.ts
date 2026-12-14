@@ -1,6 +1,6 @@
 /**
  * @fileoverview `fcc_spectrum_search_licenses` — search ULS licenses and spectrum leases
- * by callsign, licensee name, FRN, market code, radio service, status, licensee state, and
+ * by callsign, licensee name, licensee or lessor FRN, market code, radio service, status, licensee state, and
  * expiration or grant date range, one row per record with the USI that
  * `fcc_spectrum_get_license` takes.
  * @module mcp-server/tools/definitions/search-licenses
@@ -73,6 +73,18 @@ const LicenseSchema = z
       .boolean()
       .describe('True when the licensee is an individual whose name and city are withheld.'),
     frn: z.string().optional().describe('FCC Registration Number of the licensee, when filed.'),
+    leasedFrom: z
+      .array(
+        z
+          .object({
+            usi: z.string().describe('Parent license USI for fcc_spectrum_get_license.'),
+            callsign: z.string().optional().describe('Parent callsign, when filed.'),
+            frn: z.string().describe('FCC Registration Number on the parent license.'),
+          })
+          .describe('One matching parent license.'),
+      )
+      .optional()
+      .describe('Parent licenses matching lessor_frn, included only for that search.'),
     applicantType: z
       .string()
       .optional()
@@ -110,7 +122,7 @@ const LicenseSchema = z
 export const searchLicenses = tool('fcc_spectrum_search_licenses', {
   title: 'Search FCC ULS licenses',
   description:
-    'Search FCC ULS licenses and spectrum leases by callsign, licensee name, FCC Registration Number (FRN), market code, radio service, status, licensee state, and expiration or grant date range, returning one row per record with its unique system identifier (USI) for fcc_spectrum_get_license. At least one of callsign, licensee, frn, market_code, radio_service, or state is required; status and the date bounds only narrow. Defaults to active records; pass status "any" to include expired, cancelled, and terminated ones. Licensee name matching is word-based (every word must appear as a word prefix), not fuzzy.',
+    'Search FCC ULS licenses and spectrum leases by callsign, licensee name, licensee or lessor FCC Registration Number (FRN), market code, radio service, status, licensee mailing state, and expiration or grant date range, returning one row per record with its unique system identifier (USI) for fcc_spectrum_get_license. At least one of callsign, licensee, frn, lessor_frn, market_code, radio_service, or state is required. Status and the date bounds only narrow. On leases, frn matches the lessee and lessor_frn matches the parent licensee. Defaults to active records. Pass status "any" to include expired, cancelled, and terminated ones. Licensee name matching is word-based (every word must appear as a word prefix), not fuzzy.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     callsign: blankAsUnset(callsignSchema.optional()).describe(
@@ -120,7 +132,10 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
       'Licensee name words, with at least one letter or digit; every word must match the start of a word in the name, in any order (e.g. "verizon wireless"). A word joined by - or & ("T-Mobile", "AT&T") matches its pieces side by side.',
     ),
     frn: blankAsUnset(frnSchema.optional()).describe(
-      'FCC Registration Number, up to 10 digits; spaces and hyphens are removed and it is left-padded with zeros.',
+      'FCC Registration Number of the licensee (lessee on a lease), up to 10 digits. Spaces and hyphens are removed and it is left-padded with zeros.',
+    ),
+    lessor_frn: blankAsUnset(frnSchema.optional()).describe(
+      'Find leases linked by USI to a parent license with this FRN. Same normalization as frn. All other filters apply to the lease.',
     ),
     market_code: blankAsUnset(marketCodeSchema.optional()).describe(
       'Market code of a geographic-area license, matched exactly, e.g. "PEA016", "CMA020", "D06037", or "NW" (nationwide); results carry it as marketCode. Case, spaces, and hyphens are ignored, and the digits are left-padded with zeros ("pea16" reads as PEA016).',
@@ -180,6 +195,7 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
         callsign: z.string().optional().describe('Normalized callsign filter.'),
         licensee: z.string().optional().describe('Licensee name words searched.'),
         frn: z.string().optional().describe('Normalized FRN filter.'),
+        lessor_frn: z.string().optional().describe('Normalized parent license FRN filter.'),
         market_code: z.string().optional().describe('Normalized market code filter.'),
         radio_service: z.string().optional().describe('Radio service code filter.'),
         status: z.string().describe('Status filter, default included.'),
@@ -193,7 +209,9 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
     notice: z
       .string()
       .optional()
-      .describe('Why nothing matched, what redaction excluded, or how to page further.'),
+      .describe(
+        'Coverage limits, why nothing matched, what redaction excluded, or how to page further.',
+      ),
   },
   enrichmentTrailer: { appliedFilters: { render: renderAppliedFilters } },
   errors: [
@@ -210,7 +228,7 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'No search field was supplied.',
       recovery:
-        'Provide at least one of callsign, licensee, frn, market_code, radio_service, or state; call fcc_spectrum_list_reference with topic "radio_services" for valid service codes.',
+        'Provide at least one of callsign, licensee, frn, lessor_frn, market_code, radio_service, or state. Call fcc_spectrum_list_reference with topic "radio_services" for valid service codes.',
     },
     {
       reason: 'invalid_date_range',
@@ -253,6 +271,7 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
       ...(input.callsign && { callsign: input.callsign }),
       ...(input.licensee && { licensee: input.licensee }),
       ...(input.frn && { frn: input.frn }),
+      ...(input.lessor_frn && { lessor_frn: input.lessor_frn }),
       ...(input.market_code && { market_code: input.market_code }),
       ...(input.radio_service && { radio_service: input.radio_service }),
       status: input.status,
@@ -269,6 +288,7 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
       !input.callsign &&
       !input.licensee &&
       !input.frn &&
+      !input.lessor_frn &&
       !input.market_code &&
       !input.radio_service &&
       !input.state
@@ -308,6 +328,7 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
       callsign: input.callsign,
       licensee: input.licensee,
       frn: input.frn,
+      lessorFrn: input.lessor_frn,
       marketCode: input.market_code,
       radioService: input.radio_service,
       status: input.status,
@@ -327,6 +348,11 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
 
     const fragments: string[] = [];
     if (input.limit > limit) fragments.push(`limit ${input.limit} was clamped to ${limit}.`);
+    if (input.lessor_frn) {
+      fragments.push(
+        'Only leases linked by USI to an indexed parent license with the requested FRN match. A missing parent or unfiled FRN leaves the lessor unknown.',
+      );
+    }
     if (page.total === 0) {
       if (input.status === 'A') {
         fragments.push(
@@ -402,6 +428,11 @@ export const searchLicenses = tool('fcc_spectrum_search_licenses', {
         `- **Licensee:** ${licenseeText(license.licenseeName, license.licenseeRedacted)} · **Redacted:** ${yesNo(license.licenseeRedacted)}${license.frn ? ` · **FRN:** ${license.frn}` : ''}${license.applicantType ? ` · **Applicant type:** ${license.applicantType}` : ''}`,
         `- **Status:** ${license.licenseStatus} (${license.statusLabel}) · **Service:** ${license.radioServiceCode} (${inline(license.radioServiceLabel)}) · **Group:** ${license.serviceGroup} · **Lease:** ${yesNo(license.isLease)}`,
       );
+      for (const parent of license.leasedFrom ?? []) {
+        lines.push(
+          `- **Leased from:** ${callsignText(parent.callsign)} · USI ${parent.usi} · FRN ${parent.frn}`,
+        );
+      }
       if (license.licenseeCity || license.licenseeState) {
         lines.push(
           `- **Licensee address:** ${[license.licenseeCity && inline(license.licenseeCity), license.licenseeState].filter(Boolean).join(', ')}`,

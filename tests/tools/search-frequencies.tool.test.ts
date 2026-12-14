@@ -860,6 +860,8 @@ describe('filing quirks', () => {
       { frequency_low: 3600, kind: 'site' },
       { frequency_low: 3600, radio_service: 'CW' },
       { frequency_low: 3500, frequency_high: 3549 },
+      { frequency_low: 3500, frequency_high: 3550 },
+      { frequency_low: 3650, frequency_high: 3700 },
       { frequency_low: 3651, frequency_high: 3700 },
     ]) {
       expect(page(await run(input)).notice ?? '', JSON.stringify(input)).not.toContain(
@@ -867,6 +869,7 @@ describe('filing quirks', () => {
       );
     }
     expect(page(await run({ frequency_low: 3.6, unit: 'GHz' })).notice).toContain(PAL_NOT_MATCHED);
+    expect(page(await run({ frequency_low: 3650.0000004 })).notice).toContain(PAL_NOT_MATCHED);
   });
 
   it('returns a block filed under several partition areas once, listing the areas', async () => {

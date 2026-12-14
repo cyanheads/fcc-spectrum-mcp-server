@@ -70,6 +70,17 @@ export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 
 let _config: ServerConfig | undefined;
 
+/** Deployments opting out of wide searches keep the original limit. */
+export const NARROW_RADIUS_KM = 100;
+
+/**
+ * tool() inspects schema metadata before startup to check header declarations.
+ * That inspection sees the default. By tools/list, setup has validated the switch.
+ */
+export function radiusCeilingKm(): number {
+  return _config?.wideRadius === false ? NARROW_RADIUS_KM : 230;
+}
+
 /** Lazily parse and cache the server configuration from the environment. */
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {

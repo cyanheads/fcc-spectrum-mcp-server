@@ -100,6 +100,8 @@ const SPOKANE = { latitude: dms(47, 39, 32), longitude: dms(117, 25, 33, true) }
 
 const MARKET_HINT =
   'Market-area licenses (PCS, AWS, 700 MHz, 3.7 GHz) usually have no site records; call fcc_spectrum_search_frequencies with kind "market".';
+const PATH_HINT =
+  'Candidate receive frequencies come from the path transmitter. ULS does not tie a frequency to a specific path. Missing or shared receive locations and intermediate hops are excluded from path matching.';
 
 const run = (input: Record<string, unknown>) => runToolContract(findTransmitters, input as never);
 const page = (result: ContractResult) => successOf<Page>(result);
@@ -132,16 +134,18 @@ async function handlerTrace(definition: typeof findTransmitters, input: Record<s
 
 /**
  * find_transmitters and the tool harness from a fresh module graph loaded with
- * FCC_SPECTRUM_WIDE_RADIUS set to `value`: the definition reads the switch when it loads, and
- * the harness points that graph's own service accessor at an index.
+ * FCC_SPECTRUM_WIDE_RADIUS set to `value`. Parse the config as server setup does before
+ * advertising or calling the tool.
  */
 async function loadWithWideRadius(value: string) {
   vi.resetModules();
   vi.stubEnv('FCC_SPECTRUM_WIDE_RADIUS', value);
-  const [{ findTransmitters: definition }, harness] = await Promise.all([
+  const [{ findTransmitters: definition }, harness, config] = await Promise.all([
     import('@/mcp-server/tools/definitions/find-transmitters.tool.js'),
     import('../fixtures/tool-harness.js'),
+    import('@/config/server-config.js'),
   ]);
+  config.getServerConfig();
   vi.unstubAllEnvs();
   return { definition, harness };
 }
@@ -651,14 +655,14 @@ describe('warm index', () => {
         await run({ ...SEATTLE, frequency_low: 500, frequency_high: 510, radio_service: 'CD' }),
       );
       expect(result.notice).toBe(
-        `No FCC-licensed site within 5 km is authorized on 500–510 MHz under these filters; raise radius_km (max 230), widen the band (lower frequency_low or raise frequency_high), drop radio_service, pass status "any", or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT}`,
+        `No FCC-licensed site within 5 km matches 500–510 MHz under these filters; raise radius_km (max 230), widen the band (lower frequency_low or raise frequency_high), drop radio_service, pass status "any", or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT} ${PATH_HINT}`,
       );
     });
 
     it('suggests frequency_high for a single-frequency search with nothing on it', async () => {
       const result = page(await run({ ...SEATTLE, frequency_low: 500, status: 'any' }));
       expect(result.notice).toBe(
-        `No FCC-licensed site within 5 km is authorized on 500 MHz under these filters; raise radius_km (max 230), widen the band with frequency_high, or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT}`,
+        `No FCC-licensed site within 5 km matches 500 MHz under these filters; raise radius_km (max 230), widen the band with frequency_high, or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT} ${PATH_HINT}`,
       );
     });
   });
@@ -1112,7 +1116,7 @@ describe('the 230 km radius', () => {
     const near = page(await run({ ...CENTER, ...band, radius_km: 100 }));
     expect(near).toMatchObject({ totalCount: 0, sites: [] });
     expect(near.notice).toBe(
-      `No FCC-licensed site within 100 km is authorized on 150.5625–150.7375 MHz under these filters; raise radius_km (max 230), widen the band (lower frequency_low or raise frequency_high), pass status "any", or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT}`,
+      `No FCC-licensed site within 100 km matches 150.5625–150.7375 MHz under these filters; raise radius_km (max 230), widen the band (lower frequency_low or raise frequency_high), pass status "any", or call fcc_spectrum_search_frequencies to search by state. ${MARKET_HINT} ${PATH_HINT}`,
     );
   });
 

@@ -1,6 +1,6 @@
 # fcc-spectrum-mcp-server - Directory Structure
 
-Generated on: 2026-11-18 05:51:07
+Generated on: 2026-12-14 22:52:14
 
 ```text
 fcc-spectrum-mcp-server/
@@ -149,7 +149,6 @@ fcc-spectrum-mcp-server/
 │   │   ├── mirror-refresh.ts
 │   │   └── mirror-verify.ts
 │   ├── config/
-│   │   ├── load-env.ts
 │   │   └── server-config.ts
 │   ├── mcp-server/
 │   │   ├── resources/
@@ -197,6 +196,8 @@ fcc-spectrum-mcp-server/
 │   │   ├── tool-harness.ts
 │   │   ├── uls-fixtures.ts
 │   │   └── uls-index.ts
+│   ├── integration/
+│   │   └── startup.test.ts
 │   ├── resources/
 │   │   └── license.resource.test.ts
 │   ├── services/
@@ -223,6 +224,7 @@ fcc-spectrum-mcp-server/
 │   │   ├── get-license.tool.test.ts
 │   │   ├── input-schemas.test.ts
 │   │   ├── list-reference.tool.test.ts
+│   │   ├── occupied-bands.test.ts
 │   │   ├── search-frequencies.tool.test.ts
 │   │   └── search-licenses.tool.test.ts
 │   ├── fuzz.test.ts
@@ -249,6 +251,7 @@ fcc-spectrum-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

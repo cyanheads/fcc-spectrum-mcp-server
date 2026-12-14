@@ -1,13 +1,13 @@
 /**
  * @fileoverview `fcc_spectrum_find_transmitters` — FCC-licensed sites within a
- * radius of a coordinate, nearest first, each with the frequencies authorized there.
+ * radius of a coordinate, nearest first, with direct assignments and receive candidates.
  * @module mcp-server/tools/definitions/find-transmitters
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter } from '@cyanheads/mcp-ts-core/utils';
-import { getServerConfig } from '@/config/server-config.js';
+import { NARROW_RADIUS_KM, radiusCeilingKm } from '@/config/server-config.js';
 import {
   bandText,
   callsignText,
@@ -32,18 +32,11 @@ import {
   unitSchema,
 } from '@/mcp-server/tools/input-schemas.js';
 import { resolveBand } from '@/services/uls/normalize.js';
-import { getUlsIndexService, radioServiceLabel } from '@/services/uls/uls-index-service.js';
-
-/** The radius_km ceiling before the wider one, and still the ceiling with the switch off. */
-const NARROW_RADIUS_KM = 100;
-
-/**
- * The radius_km ceiling the schema advertises and enforces: 230 km, which holds the 113, 169,
- * and 229 km co-channel distances of 47 CFR 90.621(b), or 100 km under
- * FCC_SPECTRUM_WIDE_RADIUS=false. Read when this module loads, since the schema is built then;
- * `src/index.ts` loads `.env` before any definition.
- */
-const RADIUS_CEILING_KM = getServerConfig().wideRadius ? 230 : NARROW_RADIUS_KM;
+import {
+  getUlsIndexService,
+  PATH_COVERAGE_NOTICE,
+  radioServiceLabel,
+} from '@/services/uls/uls-index-service.js';
 
 /** Calls that use the radius past 100 km, the input FCC_SPECTRUM_WIDE_RADIUS=false refuses. */
 const wideRadiusSearches = createCounter(
@@ -55,6 +48,22 @@ const wideRadiusSearches = createCounter(
 const SiteFrequencySchema = z
   .object({
     frequencyMhz: z.number().describe('Assigned (center) frequency, MHz.'),
+    receiveCandidate: z
+      .object({
+        transmitLocationNumber: z
+          .number()
+          .describe('Filed transmit location number on this license.'),
+        transmitAntennaNumber: z
+          .number()
+          .describe('Antenna at that transmit location filing the frequency.'),
+        pathNumbers: z
+          .array(z.number().describe('Filed path number.'))
+          .describe('Distinct path numbers from that antenna to this endpoint.'),
+      })
+      .optional()
+      .describe(
+        'Candidate receive frequency from the indicated transmitter. Power belongs to the transmitter. ULS identifies no specific frequency for a path. Absent for direct assignments.',
+      ),
     upperMhz: z.number().optional().describe('Upper edge when the assignment is a range, MHz.'),
     bandwidthMhz: z
       .number()
@@ -77,7 +86,7 @@ const SiteFrequencySchema = z
       .describe('Distinct emission designators filed for this frequency.'),
   })
   .describe(
-    'One frequency authorized at the site, collapsed across antennas and modulation steps.',
+    'Direct assignment collapsed across antennas, or a receive candidate per transmit antenna.',
   );
 
 const SiteSchema = z
@@ -170,16 +179,20 @@ const SiteSchema = z
       ),
     frequencyCount: z
       .number()
-      .describe('Frequencies at the site (only those overlapping the band when one is given).'),
+      .describe(
+        'Direct assignments plus candidate rows per transmitting antenna, before the display limit.',
+      ),
     frequenciesShown: z.number().describe('Frequencies listed, after max_frequencies_per_site.'),
-    frequencies: z.array(SiteFrequencySchema).describe('Frequencies at the site, ascending.'),
+    frequencies: z
+      .array(SiteFrequencySchema)
+      .describe('Matching rows in ascending frequency order.'),
   })
   .describe('One FCC-licensed site with its filed location role.');
 
 export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
   title: 'Find FCC-licensed sites near a point',
   description:
-    'Find FCC-licensed sites within a radius of a coordinate, nearest first, each with its callsign, licensee, distance, coordinates, filed location type and class, ground elevation, structure height, and authorized frequencies. Filter by frequency or band, radio service, location type, location class, and live status (active by default). Unset location_class keeps all filed roles, including receive and passive locations; filed classes describe authorization, not actual on-air activity. Coordinates are decimal degrees. Mobile and temporary-fixed operating areas are returned at their center with radiusKm and match when the center lies within radius_km. Locations without valid coordinates are omitted; market-area licenses without site records are found with fcc_spectrum_search_frequencies.',
+    'Find FCC-licensed sites within a radius of a coordinate, nearest first, with callsign, licensee, distance, coordinates, filed location type and class, ground elevation, structure height, and direct assignments. Frequency and band searches also match candidate receive frequencies at unique receive (R) and passive (P) path endpoints via the transmit antenna. ULS does not specify which frequency each path uses or establish on-air activity. Omit location_class to include all roles. Filter by radio service, location type, location class, and live status (active by default). Coordinates are decimal degrees. Mobile and temporary-fixed areas match at their center and include radiusKm. Sites without valid coordinates are omitted. For market-area licenses without site records use fcc_spectrum_search_frequencies.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     latitude: latitudeSchema.describe(
@@ -191,11 +204,29 @@ export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
     radius_km: z
       .number()
       .min(0.1)
-      .max(RADIUS_CEILING_KM)
+      .check(({ value, issues }) => {
+        const maximum = radiusCeilingKm();
+        if (value > maximum) {
+          issues.push({
+            code: 'too_big',
+            origin: 'number',
+            maximum,
+            inclusive: true,
+            input: value,
+          });
+        }
+      })
       .default(5)
-      .describe(`Search radius in km (0.1–${RADIUS_CEILING_KM}).`),
+      .meta({
+        get maximum() {
+          return radiusCeilingKm();
+        },
+        get description() {
+          return `Search radius in km (0.1–${radiusCeilingKm()}).`;
+        },
+      }),
     frequency_low: blankAsUnset(frequencySchema.optional()).describe(
-      "Only sites authorized on this frequency, in unit; with frequency_high, the band's lower edge. Matches any assignment whose occupied band overlaps.",
+      "Frequency in unit, or the band's lower edge with frequency_high. Two bands must overlap beyond a shared edge. Point searches and point assignments include a ±0.5 Hz tolerance.",
     ),
     frequency_high: blankAsUnset(frequencySchema.optional()).describe(
       'Band upper edge in unit; requires frequency_low.',
@@ -273,7 +304,7 @@ export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
     notice: z
       .string()
       .optional()
-      .describe('Why nothing matched and how to widen the search, or how to page further.'),
+      .describe('Path coverage, how to widen the search, or how to page further.'),
   },
   enrichmentTrailer: {
     searchCenter: {
@@ -412,8 +443,9 @@ export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
         `max_frequencies_per_site ${input.max_frequencies_per_site} was clamped to ${maxFrequenciesPerSite}.`,
       );
     if (page.total === 0) {
+      const ceiling = radiusCeilingKm();
       const widen = orList([
-        input.radius_km < RADIUS_CEILING_KM && `raise radius_km (max ${RADIUS_CEILING_KM})`,
+        input.radius_km < ceiling && `raise radius_km (max ${ceiling})`,
         band &&
           (input.frequency_high === undefined
             ? 'widen the band with frequency_high'
@@ -424,10 +456,18 @@ export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
         input.status !== 'any' && 'pass status "any"',
         band && 'call fcc_spectrum_search_frequencies to search by state',
       ]);
+      const verb =
+        band && page.pathCoverageIncomplete === undefined ? 'is authorized on' : 'matches';
       fragments.push(
-        `No FCC-licensed site within ${input.radius_km} km ${band ? `is authorized on ${bandText(band.lowMhz, band.highMhz)} under` : 'matches'} these filters${widen ? `; ${widen}` : ''}.`,
+        `No FCC-licensed site within ${input.radius_km} km ${verb}${band ? ` ${bandText(band.lowMhz, band.highMhz)} under` : ''} these filters${widen ? `; ${widen}` : ''}.`,
         'Market-area licenses (PCS, AWS, 700 MHz, 3.7 GHz) usually have no site records; call fcc_spectrum_search_frequencies with kind "market".',
       );
+    }
+    if (page.pathCoverageIncomplete !== undefined) {
+      fragments.push(
+        'Candidate receive frequencies come from the path transmitter. ULS does not tie a frequency to a specific path. Missing or shared receive locations and intermediate hops are excluded from path matching.',
+      );
+      if (page.pathCoverageIncomplete) fragments.push(PATH_COVERAGE_NOTICE);
     }
     if (page.nextCursor) {
       fragments.push(
@@ -476,8 +516,12 @@ export const findTransmitters = tool('fcc_spectrum_find_transmitters', {
         '|--------------:|----------:|--------------:|:----------------|----------:|-------------:|:----------|',
       );
       for (const frequency of site.frequencies) {
+        const source = frequency.receiveCandidate;
+        const provenance = source
+          ? ` (Candidate receive from transmitter location ${source.transmitLocationNumber}, antenna ${source.transmitAntennaNumber}, path numbers ${source.pathNumbers.join(', ')}. Power is the transmitter’s.)`
+          : '';
         lines.push(
-          `| ${frequency.frequencyMhz} | ${frequency.upperMhz ?? '—'} | ${frequency.bandwidthMhz ?? '—'} | ${frequency.stationClasses.length ? cell(frequency.stationClasses.join(', ')) : '—'} | ${frequency.maxErpW ?? '—'} | ${frequency.maxEirpDbm ?? '—'} | ${frequency.emissions.length ? cell(frequency.emissions.join(', ')) : '—'} |`,
+          `| ${frequency.frequencyMhz}${provenance} | ${frequency.upperMhz ?? '—'} | ${frequency.bandwidthMhz ?? '—'} | ${frequency.stationClasses.length ? cell(frequency.stationClasses.join(', ')) : '—'} | ${frequency.maxErpW ?? '—'} | ${frequency.maxEirpDbm ?? '—'} | ${frequency.emissions.length ? cell(frequency.emissions.join(', ')) : '—'} |`,
         );
       }
     }

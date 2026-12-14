@@ -55,6 +55,8 @@ export interface LicenseSummary extends LicenseeFields {
   grantDate?: string;
   isLease: boolean;
   lastActionDate?: string;
+  /** Only parents matching the requested lessor FRN, in USI order. */
+  leasedFrom?: { callsign?: string; frn: string; usi: string }[];
   licenseeCity?: string;
   licenseeState?: string;
   licenseStatus: string;
@@ -79,6 +81,7 @@ export interface SearchLicensesParams {
   /** Inclusive `YYYY-MM-DD` bounds on the grant date; a record without one never matches. */
   grantedAfter?: string | undefined;
   grantedBefore?: string | undefined;
+  lessorFrn?: string | undefined;
   licensee?: string | undefined;
   limit: number;
   marketCode?: string | undefined;
@@ -348,6 +351,12 @@ export interface SiteFrequency {
   frequencyMhz: number;
   maxEirpDbm?: number;
   maxErpW?: number;
+  /** Present only for a candidate receive frequency. Both power values belong to this source. */
+  receiveCandidate?: {
+    pathNumbers: number[];
+    transmitAntennaNumber: number;
+    transmitLocationNumber: number;
+  };
   stationClasses: string[];
   upperMhz?: number;
 }
@@ -361,7 +370,7 @@ export interface TransmitterSite extends LicenseeFields {
   distanceKm: number;
   frequencies: SiteFrequency[];
   frequenciesShown: number;
-  /** Collapsed frequencies at the site (band-overlapping only when a band is given). */
+  /** Direct frequencies plus, with a band, candidate frequencies per transmit antenna. */
   frequencyCount: number;
   groundElevationM?: number;
   isLease: boolean;

@@ -34,7 +34,11 @@ import {
 } from '@/mcp-server/tools/input-schemas.js';
 import { PAL_BAND_MHZ } from '@/services/uls/codes.js';
 import { resolveBand } from '@/services/uls/normalize.js';
-import { getUlsIndexService, radioServiceLabel } from '@/services/uls/uls-index-service.js';
+import {
+  getUlsIndexService,
+  OVERLAP_EPSILON_MHZ,
+  radioServiceLabel,
+} from '@/services/uls/uls-index-service.js';
 
 const KINDS = ['site', 'market', 'both'] as const;
 
@@ -173,7 +177,7 @@ export const searchFrequencies = tool('fcc_spectrum_search_frequencies', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     frequency_low: frequencySchema.describe(
-      "Frequency in unit; with frequency_high, the band's lower edge. Matches any authorization whose occupied band overlaps.",
+      "Frequency in unit, or the band's lower edge with frequency_high. Two bands must overlap beyond a shared edge. Point searches and point assignments include a ±0.5 Hz tolerance.",
     ),
     frequency_high: blankAsUnset(frequencySchema.optional()).describe(
       'Band upper edge in unit; omit to search a single frequency.',
@@ -413,9 +417,13 @@ export const searchFrequencies = tool('fcc_spectrum_search_frequencies', {
         'Individual licensees are excluded from name search while redaction is on; search without licensee to see them.',
       );
     }
+    const overlapsPal =
+      band.lowMhz === band.highMhz
+        ? band.lowMhz - OVERLAP_EPSILON_MHZ <= PAL_BAND_MHZ.high &&
+          band.highMhz + OVERLAP_EPSILON_MHZ >= PAL_BAND_MHZ.low
+        : band.lowMhz < PAL_BAND_MHZ.high && band.highMhz > PAL_BAND_MHZ.low;
     if (
-      band.lowMhz <= PAL_BAND_MHZ.high &&
-      band.highMhz >= PAL_BAND_MHZ.low &&
+      overlapsPal &&
       input.kind !== 'site' &&
       (!input.radio_service || input.radio_service === 'PL')
     ) {

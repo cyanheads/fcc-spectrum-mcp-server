@@ -1,6 +1,5 @@
 /**
- * @fileoverview Tests for the server entry point's wiring: the `.env` preload, ahead of every
- * definition that reads a setting when it loads; the options passed to `createApp()`
+ * @fileoverview Tests for the server entry point's wiring: the options passed to createApp()
  * (definitions, session mode, the redaction sentence in the server instructions, the advertised
  * radius ceiling); `setup()` initializing the index service from the server config and
  * starting the ingest schedule only under the HTTP transport, and `teardown()` stopping the
@@ -42,21 +41,8 @@ const DEFAULT_ENV = {
   FCC_SPECTRUM_BASE_URL: 'https://uls.invalid/download/pub/uls/',
 };
 
-const enoent = () =>
-  Object.assign(new Error('ENOENT: no such file, open .env'), { code: 'ENOENT' });
-
 const core = (mcpTransportType: 'http' | 'stdio') =>
   ({ config: { mcpTransportType } }) as unknown as CoreServices;
-
-/**
- * A `process.loadEnvFile` stand-in for a `.env` file holding `entries`. Like the real one, it
- * never overrides a variable the environment already sets.
- */
-const dotenv = (entries: Record<string, string>) => () => {
-  for (const [name, value] of Object.entries(entries)) {
-    if (process.env[name] === undefined) vi.stubEnv(name, value);
-  }
-};
 
 /** The `radius_km` maximum the find_transmitters definition handed to `createApp()` advertises. */
 function advertisedRadiusCeiling(options: CreateAppOptions): number | undefined {
@@ -68,18 +54,10 @@ function advertisedRadiusCeiling(options: CreateAppOptions): number | undefined 
   return schema.properties?.radius_km?.maximum;
 }
 
-/**
- * Load `src/index.ts` fresh under `env` (`undefined` unsets a variable), with
- * `process.loadEnvFile` replaced by `loadEnv`, and return what it handed `createApp()`
- * alongside the modules it wired.
- */
-async function loadIndex(
-  env: Record<string, string | undefined> = {},
-  loadEnv: () => void = () => {},
-) {
+/** Load the entry with a fresh server config and capture its createApp options. */
+async function loadIndex(env: Record<string, string | undefined> = {}) {
   vi.resetModules();
   for (const [name, value] of Object.entries({ ...DEFAULT_ENV, ...env })) vi.stubEnv(name, value);
-  const loadEnvFile = vi.spyOn(process, 'loadEnvFile').mockImplementation(loadEnv);
 
   await import('@/index.js');
 
@@ -91,7 +69,7 @@ async function loadIndex(
   const calls = vi.mocked(createApp).mock.calls;
   expect(calls).toHaveLength(1);
   const options = calls[0]?.[0] as CreateAppOptions;
-  return { options, loadEnvFile, schedule, indexService, tools, resources };
+  return { options, schedule, indexService, tools, resources };
 }
 
 afterEach(() => {
@@ -99,54 +77,24 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('.env preload', () => {
-  it('loads ./.env before createApp() and tolerates its absence', async () => {
-    const { loadEnvFile } = await loadIndex({}, () => {
-      throw enoent();
-    });
-    const { createApp } = await import('@cyanheads/mcp-ts-core');
-    expect(loadEnvFile).toHaveBeenCalled();
-    for (const args of loadEnvFile.mock.calls) expect(args).toEqual([]);
-    expect(loadEnvFile.mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(createApp).mock.invocationCallOrder[0] ?? Number.NEGATIVE_INFINITY,
-    );
+describe('startup configuration', () => {
+  it('defers a bad setting until createApp reads the options', async () => {
+    const { options } = await loadIndex({ FCC_SPECTRUM_WIDE_RADIUS: 'maybe' });
+    expect(() => options.instructions).toThrow('FCC_SPECTRUM_WIDE_RADIUS');
+    await expect(options.setup?.(core('stdio'))).rejects.toThrow('FCC_SPECTRUM_WIDE_RADIUS');
   });
 
-  it('reads settings only ./.env carries in the definitions and in setup()', async () => {
-    const mirrorDir = join(tmpdir(), 'fcc-spectrum-index-test-dotenv-unused');
-    const { options, indexService } = await loadIndex(
-      { FCC_SPECTRUM_MIRROR_DIR: undefined, FCC_SPECTRUM_WIDE_RADIUS: undefined },
-      dotenv({ FCC_SPECTRUM_MIRROR_DIR: mirrorDir, FCC_SPECTRUM_WIDE_RADIUS: 'false' }),
-    );
-    expect(advertisedRadiusCeiling(options)).toBe(100);
-    await options.setup?.(core('stdio'));
-    expect(indexService.initUlsIndexService).toHaveBeenCalledWith(
-      expect.objectContaining({ mirrorDir }),
-    );
-  });
-
-  it('keeps an environment setting over the one ./.env carries', async () => {
-    const { options } = await loadIndex(
-      { FCC_SPECTRUM_WIDE_RADIUS: 'true' },
-      dotenv({ FCC_SPECTRUM_WIDE_RADIUS: 'false' }),
-    );
-    expect(advertisedRadiusCeiling(options)).toBe(230);
-  });
-
-  it('advertises the 230 km radius when nothing sets FCC_SPECTRUM_WIDE_RADIUS', async () => {
-    const { options } = await loadIndex({ FCC_SPECTRUM_WIDE_RADIUS: undefined });
-    expect(advertisedRadiusCeiling(options)).toBe(230);
-  });
-
-  it('fails startup when ./.env exists but cannot be read', async () => {
-    vi.resetModules();
-    vi.spyOn(process, 'loadEnvFile').mockImplementation(() => {
-      throw Object.assign(new Error('EACCES: permission denied, open .env'), { code: 'EACCES' });
-    });
-    await expect(import('@/index.js')).rejects.toThrow('EACCES');
-    const { createApp } = await import('@cyanheads/mcp-ts-core');
-    expect(createApp).not.toHaveBeenCalled();
-  });
+  it.each([
+    [undefined, 230],
+    ['false', 100],
+  ] as const)(
+    'advertises the configured ceiling after setup with wide radius %s',
+    async (value, maximum) => {
+      const { options } = await loadIndex({ FCC_SPECTRUM_WIDE_RADIUS: value });
+      await options.setup?.(core('stdio'));
+      expect(advertisedRadiusCeiling(options)).toBe(maximum);
+    },
+  );
 });
 
 describe('createApp() options', () => {
@@ -157,6 +105,7 @@ describe('createApp() options', () => {
       title: 'fcc-spectrum-mcp-server',
       prompts: [],
       skills: 'skills',
+      usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
       sessionMode: 'stateless',
     });
     expect(options.tools).toBe(tools.allToolDefinitions);
@@ -264,18 +213,15 @@ describe('teardown()', () => {
     const { options, schedule, indexService } = await loadIndex();
     await options.setup?.(core('http'));
     const close = vi.spyOn(indexService.UlsIndexService.prototype, 'close');
-    let jobStopped!: () => void;
-    vi.mocked(schedule.stopIngestSchedule).mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        jobStopped = resolve;
-      }),
-    );
+    const job = Promise.withResolvers<void>();
+    vi.mocked(schedule.stopIngestSchedule).mockReturnValueOnce(job.promise);
 
     const teardown = options.teardown?.(core('http'));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(schedule.stopIngestSchedule).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
     expect(close).not.toHaveBeenCalled();
 
-    jobStopped();
+    job.resolve();
     await teardown;
     expect(close).toHaveBeenCalledTimes(1);
   });

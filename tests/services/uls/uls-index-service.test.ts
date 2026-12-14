@@ -1881,12 +1881,34 @@ describe('microwave paths across a daily file and a pre-path generation', () => 
     const migrated = found(await service.getLicense({ usi: '9001', maxFrequencies: 100 }));
     expect(migrated).toMatchObject({ pathCoverageIncomplete: true, pathTotal: 0, pathsShown: 0 });
     expect(pathsByAntenna(migrated)).toEqual([]);
+    const query = transmitters({
+      latitude: dms(34, 22, 0),
+      longitude: dms(119, 22, 0, true),
+      radiusKm: 0.1,
+      locationClass: 'R',
+      band: band(5926.03),
+    });
+    expect(await service.findTransmitters(query)).toMatchObject({
+      pathCoverageIncomplete: true,
+      rows: [],
+      total: 0,
+    });
 
     await ingester.rebuild();
     expect((await service.coverage()).index).not.toHaveProperty('pathCoverageIncomplete');
     const rebuilt = found(await service.getLicense({ usi: '9001', maxFrequencies: 100 }));
     expect(rebuilt).not.toHaveProperty('pathCoverageIncomplete');
     expect(rebuilt.pathTotal).toBe(10);
+    expect(await service.findTransmitters(query)).toMatchObject({
+      pathCoverageIncomplete: false,
+      total: 1,
+      rows: [
+        {
+          locationNumber: 2,
+          frequencies: [{ frequencyMhz: 5926.03, receiveCandidate: { pathNumbers: [3] } }],
+        },
+      ],
+    });
   });
 });
 
@@ -3319,7 +3341,8 @@ describe('band classes', () => {
     expect(await matches('site', 19999)).toEqual(['6002@1000']);
     expect(await matches('site', 20001)).toEqual([]);
     expect(await matches('market', 19999)).toEqual(['6003@10000']);
-    expect(await matches('market', 9999, 10000)).toEqual(['6003@10000']);
+    expect(await matches('market', 9999, 10000.0000001)).toEqual(['6003@10000']);
+    expect(await matches('market', 9999, 10000)).toEqual([]);
   });
 
   it('matches a frequency filed with its upper edge below it at its assigned frequency alone, in both tools', async () => {
