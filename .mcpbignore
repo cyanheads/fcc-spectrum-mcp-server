@@ -20,6 +20,9 @@
 /changelog/
 /framework-skills/
 /.cache/
+/.tsbuildinfo*
+/.vitest/
+/node_modules/.vitest-cache/
 /src/
 /docs/
 /.github/
